@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Mishap keeps a record of what went wrong in a running service,
+//// grouped so the same failure is counted rather than repeated, and
+//// without the data that could leak: no request bodies, concrete URLs,
+//// exception messages or bound database values.
+////
+//// Failures arrive three ways:
+////
+//// - **Requests.** `capture` wraps a handler and records each 5xx
+////   response, grouped by method, route template and status.
+//// - **Logs.** `from_loggit` is a Loggit collector for error events
+////   outside requests, such as a crashed worker. They are grouped by the
+////   code that failed (the top stack frame, or the logger's origin), never
+////   by the message. Name a group yourself with an `error_group` field.
+//// - **Telemetry.** `from_tattle` is a Tattle handler that records spans
+////   ending in an exception, grouped by event name.
+////
+//// Each group keeps its count, first and last time, and its 50 most
+//// recent occurrences. A group can be resolved; if it happens again it
+//// opens again and is marked as a regression.
+////
+//// ```pooka
+//// module main
+////
+//// import mishap.{Occurrence}
+//// import pooka/file
+////
+//// main() {
+////   // Start from nothing, so the example can run again.
+////   let _ = file.delete("failures.sqlite3")
+////   let store = mishap.Store("failures.sqlite3")
+////   let assert Ok(Nil) = mishap.initialize(store)
+////   let failure = Occurrence("GET", "/books/:id", "Server error", 500, "req-1", 1000)
+////   let assert Ok(Nil) = mishap.record(store, failure)
+////   let assert Ok(Nil) = mishap.record(store, Occurrence("GET", "/books/:id", "Server error", 500, "req-2", 2000))
+////   let assert Ok([group]) = mishap.groups(store, 10)
+////   assert group.count == 2
+////   assert group.last_request_id == "req-2"
+//// }
+//// ```
+
+module mishap
+
+import loggit
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/string
+import pooka/time
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+import tattle
+
+/// Where failures are kept: a SQLite database file.
+class Store(path: String)
+
+/// One failure: what was asked (a method, or `LOG` and `EVENT` for other
+/// sources), where (a route template or the code that failed), its
+/// category, its status, the request ID, and when, in Unix milliseconds.
+class Occurrence(
+  method: String,
+  route: String,
+  category: String,
+  status: Int,
+  request_id: String,
+  seen_at: Int
+)
+
+/// Failures that share a method, place, category and status: how many,
+/// when first and last, whether resolved, and whether they came back after
+/// being resolved.
+class Group(
+  method: String,
+  route: String,
+  category: String,
+  status: Int,
+  count: Int,
+  first_seen: Int,
+  last_seen: Int,
+  last_request_id: String,
+  id: Int,
+  resolved_at: Option(Int),
+  resolved_by: String,
+  regressed: Bool
+) {
+  /// Is the group still open?
+  open() -> Bool {
+    resolved_at == None
+  }
+}
+
+/// Which groups to list.
+enum Show {
+  Open,
+  Resolved,
+  All
+}
+
+/// How many occurrences each group keeps.
+kept_occurrences() -> Int {
+  50
+}
+
+/// Create the tables, if they are missing. Run it once before recording.
+initialize(store: Store) -> Result(Nil, sqliter.ScopeError(error.Error)) {
+  _with_database(store, sqliter.Mode.ReadWriteCreate, fn(db) {
+    let _ = sqliter.execute(
+      db,
+      "CREATE TABLE IF NOT EXISTS mishap_groups (" +
+      "method TEXT NOT NULL, route TEXT NOT NULL, category TEXT NOT NULL, status INTEGER NOT NULL, " +
+      "occurrences INTEGER NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, " +
+      "last_request_id TEXT NOT NULL, resolved_at INTEGER, resolved_by TEXT NOT NULL DEFAULT '', " +
+      "regressed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (method, route, category, status))",
+      value.none()
+    )?
+    let _ = sqliter.execute(
+      db,
+      "CREATE TABLE IF NOT EXISTS mishap_occurrences (group_id INTEGER NOT NULL, request_id TEXT NOT NULL, seen_at INTEGER NOT NULL)",
+      value.none()
+    )?
+    let _ = sqliter.execute(
+      db,
+      "CREATE INDEX IF NOT EXISTS mishap_occurrences_group ON mishap_occurrences (group_id, seen_at)",
+      value.none()
+    )?
+    Ok(Nil)
+  })
+}
+
+/// Record a sanitized occurrence. Pass route templates and stable categories.
+/// A resolved group that happens again opens again, marked as a regression.
+record(store: Store, event: Occurrence) -> Result(
+  Nil,
+  sqliter.ScopeError(error.Error)
+) {
+  _with_store(store, fn(db) {
+    let method = string.slice(event.method, 0, 16)
+    let route = string.slice(event.route, 0, 512)
+    let category = string.slice(event.category, 0, 80)
+    let request_id = string.slice(event.request_id, 0, 64)
+    let _ = sqliter.execute(
+      db,
+      "INSERT INTO mishap_groups (method, route, category, status, occurrences, first_seen, last_seen, last_request_id) VALUES (?, ?, ?, ?, 1, ?, ?, ?) " +
+      "ON CONFLICT(method, route, category, status) DO UPDATE SET " +
+      "occurrences = occurrences + 1, first_seen = MIN(first_seen, excluded.first_seen), " +
+      "last_request_id = CASE WHEN excluded.last_seen >= last_seen THEN excluded.last_request_id ELSE last_request_id END, " +
+      "last_seen = MAX(last_seen, excluded.last_seen), " +
+      "regressed = CASE WHEN resolved_at IS NOT NULL THEN 1 ELSE regressed END, " +
+      "resolved_at = NULL, resolved_by = ''",
+      value.Positional([
+        value.Text(method),
+        value.Text(route),
+        value.Text(category),
+        value.Integer(event.status),
+        value.Integer(event.seen_at),
+        value.Integer(event.seen_at),
+        value.Text(request_id)
+      ])
+    )?
+    let ids = sqliter.query_as(
+      db,
+      "SELECT rowid FROM mishap_groups WHERE method = ? AND route = ? AND category = ? AND status = ?",
+      value.Positional([
+        value.Text(method),
+        value.Text(route),
+        value.Text(category),
+        value.Integer(event.status)
+      ]),
+      fn(found) { row.integer(found, 0) }
+    )?
+    match ids {
+      [id] -> {
+        let _ = sqliter.execute(
+          db,
+          "INSERT INTO mishap_occurrences (group_id, request_id, seen_at) VALUES (?, ?, ?)",
+          value.Positional(
+            [
+              value.Integer(id),
+              value.Text(request_id),
+              value.Integer(event.seen_at)
+            ]
+          )
+        )?
+        let _ = sqliter.execute(
+          db,
+          "DELETE FROM mishap_occurrences WHERE group_id = ? AND rowid NOT IN (SELECT rowid FROM mishap_occurrences WHERE group_id = ? ORDER BY seen_at DESC, rowid DESC LIMIT ?)",
+          value.Positional(
+            [
+              value.Integer(id),
+              value.Integer(id),
+              value.Integer(kept_occurrences())
+            ]
+          )
+        )?
+        Ok(Nil)
+      }
+      _ -> Ok(Nil)
+    }
+  })
+}
+
+/// Read recent groups for an application-owned dashboard or report.
+groups(store: Store, maximum: Int) -> Result(
+  List(Group),
+  sqliter.ScopeError(error.Error)
+) {
+  groups_where(store, Show.All, maximum)
+}
+
+/// Read the open, resolved or all groups, most recent first.
+groups_where(store: Store, show: Show, maximum: Int) -> Result(
+  List(Group),
+  sqliter.ScopeError(error.Error)
+) {
+  let filter = match show {
+    Show.Open -> "WHERE resolved_at IS NULL "
+    Show.Resolved -> "WHERE resolved_at IS NOT NULL "
+    Show.All -> ""
+  }
+  _with_store(store, fn(db) {
+    sqliter.query_as(
+      db,
+      _select() + filter + "ORDER BY last_seen DESC, method, route, category, status LIMIT ?",
+      value.Positional([value.Integer(int.max(0, int.min(maximum, 200)))]),
+      _group
+    )
+  })
+}
+
+/// One group by its ID.
+find(store: Store, id: Int) -> Result(
+  Option(Group),
+  sqliter.ScopeError(error.Error)
+) {
+  _with_store(store, fn(db) {
+    let found = sqliter.query_as(
+      db,
+      _select() + "WHERE rowid = ?",
+      value.Positional([value.Integer(id)]),
+      _group
+    )?
+    Ok(list.first(found))
+  })
+}
+
+/// A group's most recent occurrences, newest first.
+occurrences(store: Store, group: Group, maximum: Int) -> Result(
+  List(Occurrence),
+  sqliter.ScopeError(error.Error)
+) {
+  _with_store(store, fn(db) {
+    sqliter.query_as(
+      db,
+      "SELECT request_id, seen_at FROM mishap_occurrences WHERE group_id = ? ORDER BY seen_at DESC, rowid DESC LIMIT ?",
+      value.Positional(
+        [
+          value.Integer(group.id),
+          value.Integer(int.max(0, int.min(maximum, kept_occurrences())))
+        ]
+      ),
+      fn(found) {
+        let request_id = row.text(found, 0)?
+        let seen_at = row.integer(found, 1)?
+        Ok(
+          Occurrence(
+            group.method,
+            group.route,
+            group.category,
+            group.status,
+            request_id,
+            seen_at
+          )
+        )
+      }
+    )
+  })
+}
+
+/// Mark a group resolved by `who`. It opens again if it happens again.
+resolve(store: Store, id: Int, who: String) -> Result(
+  Nil,
+  sqliter.ScopeError(error.Error)
+) {
+  _with_store(store, fn(db) {
+    let _ = sqliter.execute(
+      db,
+      "UPDATE mishap_groups SET resolved_at = ?, resolved_by = ?, regressed = 0 WHERE rowid = ?",
+      value.Positional(
+        [
+          value.Integer(time.now().milliseconds),
+          value.Text(string.slice(who, 0, 120)),
+          value.Integer(id)
+        ]
+      )
+    )?
+    Ok(Nil)
+  })
+}
+
+/// Open a resolved group again.
+reopen(store: Store, id: Int) -> Result(Nil, sqliter.ScopeError(error.Error)) {
+  _with_store(store, fn(db) {
+    let _ = sqliter.execute(
+      db,
+      "UPDATE mishap_groups SET resolved_at = NULL, resolved_by = '' WHERE rowid = ?",
+      value.Positional([value.Integer(id)])
+    )?
+    Ok(Nil)
+  })
+}
+
+/// Remove groups whose newest occurrence predates the cutoff, and older
+/// occurrences of the groups that stay.
+prune_before(store: Store, cutoff_ms: Int) -> Result(
+  Nil,
+  sqliter.ScopeError(error.Error)
+) {
+  _with_store(store, fn(db) {
+    let _ = sqliter.execute(
+      db,
+      "DELETE FROM mishap_groups WHERE last_seen < ?",
+      value.Positional([value.Integer(cutoff_ms)])
+    )?
+    let _ = sqliter.execute(
+      db,
+      "DELETE FROM mishap_occurrences WHERE seen_at < ? OR group_id NOT IN (SELECT rowid FROM mishap_groups)",
+      value.Positional([value.Integer(cutoff_ms)])
+    )?
+    Ok(Nil)
+  })
+}
+
+_select() -> String {
+  "SELECT method, route, category, status, occurrences, first_seen, last_seen, last_request_id, rowid, resolved_at, resolved_by, regressed FROM mishap_groups "
+}
+
+_group(record: row.Row) -> Result(Group, error.Error) {
+  let method = row.text(record, 0)?
+  let route = row.text(record, 1)?
+  let category = row.text(record, 2)?
+  let status = row.integer(record, 3)?
+  let count = row.integer(record, 4)?
+  let first = row.integer(record, 5)?
+  let last = row.integer(record, 6)?
+  let request = row.text(record, 7)?
+  let id = row.integer(record, 8)?
+  let resolved = match row.integer(record, 9) {
+    Ok(at) -> Some(at)
+    Error(_) -> None
+  }
+  let by = row.text(record, 10)?
+  let regressed = row.integer(record, 11)?
+  Ok(
+    Group(
+      method,
+      route,
+      category,
+      status,
+      count,
+      first,
+      last,
+      request,
+      id,
+      resolved,
+      by,
+      regressed == 1
+    )
+  )
+}
+
+_with_store(
+  store: Store,
+  work: fn(sqliter.Connection) -> Result(a, error.Error)
+) -> Result(a, sqliter.ScopeError(error.Error)) {
+  _with_database(store, sqliter.Mode.ReadWrite, work)
+}
+
+_with_database(
+  store: Store,
+  mode: sqliter.Mode,
+  work: fn(sqliter.Connection) -> Result(a, error.Error)
+) -> Result(a, sqliter.ScopeError(error.Error)) {
+  let options = sqliter.Options(mode, 25, True)
+  sqliter.with_connection(sqliter.File(store.path), options, work)
+}
+
+// --- requests --------------------------------------------------------------------
+
+/// Wrap a handler so each 5xx response it gives is recorded. `route` names
+/// the route template a request matched, such as `/books/:id`; never pass
+/// the concrete path, which can hold data. The request ID is the request's
+/// `x-request-id` header, if it has one.
+capture(
+  store: Store,
+  route: fn(http.Request) -> String,
+  handler: fn(http.Request) -> http.Response
+) -> fn(http.Request) -> http.Response {
+  fn(request: http.Request) {
+    let response = handler(request)
+    match response.status >= 500 && response.status < 600 {
+      False -> response
+      True -> {
+        let request_id = match request.header("x-request-id") {
+          Some(found) -> found
+          None -> ""
+        }
+        _keep(
+          store,
+          Occurrence(
+            http.method_to_string(request.method),
+            route(request),
+            "Server error",
+            response.status,
+            request_id,
+            time.now().milliseconds
+          )
+        )
+        response
+      }
+    }
+  }
+}
+
+// --- other sources ------------------------------------------------------------
+
+/// A Loggit collector recording error events from outside requests:
+///
+/// ```pooka
+/// module main
+///
+/// import loggit
+/// import mishap
+///
+/// main() {
+///   let store = mishap.Store("failures.sqlite3")
+///   let assert Ok(Nil) = mishap.initialize(store)
+///   let assert Ok(_) = loggit.subscribe(loggit.Level.Error, 64, mishap.from_loggit(store))
+///   loggit.log(loggit.Level.Error, "The nightly digest failed", [
+///     #("error_group", "nightly digest"),
+///   ])
+/// }
+/// ```
+///
+/// Events that carry a `request_id` are skipped, because `capture` records
+/// those. The message is never stored.
+from_loggit(store: Store) -> fn(loggit.Event) -> Nil {
+  fn(event: loggit.Event) {
+    match list.key_find(event.fields, "request_id") {
+      Some(_) -> Nil
+      None -> {
+        let #(place, category) = match event.failure {
+          Some(failure) -> #(
+            match failure.frames {
+              [top, ..] -> top.module_name + "." + top.function_name + "/" + int.to_string(
+                top.arity
+              )
+              [] -> _origin(event.origin)
+            },
+            "Logged " + failure.kind
+          )
+          None -> #(_origin(event.origin), "Logged error")
+        }
+        // The app may name the group itself.
+        let place = match list.key_find(event.fields, "error_group") {
+          Some(named) if named != "" -> named
+          _ -> place
+        }
+        let millis = match int.divide(event.timestamp_us, 1000) {
+          Ok(found) -> found
+          Error(_) -> time.now().milliseconds
+        }
+        _keep(store, Occurrence("LOG", place, category, 0, "", millis))
+      }
+    }
+  }
+}
+
+/// A Tattle handler recording spans that end in an exception, grouped by
+/// event name:
+///
+/// ```pooka
+/// module main
+///
+/// import mishap
+/// import tattle
+///
+/// main() {
+///   let store = mishap.Store("failures.sqlite3")
+///   let assert Ok(Nil) = mishap.initialize(store)
+///   let bus = tattle.new().attach("errors", [], mishap.from_tattle(store))
+///   let _ = tattle.emit(bus, ["mail", "sent"], Nil)
+/// }
+/// ```
+from_tattle(store: Store) -> fn(tattle.Event(a)) -> Nil {
+  fn(event: tattle.Event(a)) {
+    match event.phase {
+      tattle.Phase.Exception -> _keep(
+        store,
+        Occurrence(
+          "EVENT",
+          string.join(event.name, "."),
+          match event.failure_kind {
+            Some(kind) -> "Raised " + kind
+            None -> "Raised"
+          },
+          0,
+          "",
+          time.now().milliseconds
+        )
+      )
+      _ -> Nil
+    }
+  }
+}
+
+// Where a plain log call came from. Loggit itself is no answer.
+_origin(origin: Option(String)) -> String {
+  match origin {
+    Some(found) if found != "" && found != "loggit" -> found
+    _ -> "(log)"
+  }
+}
+
+_keep(store: Store, event: Occurrence) -> Nil {
+  match record(store, event) {
+    Ok(Nil) -> Nil
+    Error(_) -> loggit.log(
+      loggit.Level.Warning,
+      "Could not record a failure",
+      []
+    )
+  }
+}

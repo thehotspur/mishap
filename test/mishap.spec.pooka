@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module mishap_test
+
+import loggit
+import mishap.{Occurrence}
+import pooka/file
+import pooka/http
+import pooka/list
+import pooka/string
+import tattle
+
+// Each test uses a database of its own, because tests run at the same time.
+_store(name: String) -> mishap.Store {
+  let assert Ok(Nil) = file.create_directories("build/mishap-test")
+  let path = "build/mishap-test/" + name + ".sqlite3"
+  let _ = file.delete(path)
+  let store = mishap.Store(path)
+  let assert Ok(Nil) = mishap.initialize(store)
+  store
+}
+
+_failure(route: String, request_id: String, at: Int) -> Occurrence {
+  Occurrence("GET", route, "Server error", 500, request_id, at)
+}
+
+test "the same failure is one group, counted" {
+  let store = _store("group")
+  let assert Ok(Nil) = mishap.record(store, _failure("/books/:id", "a", 1000))
+  let assert Ok(Nil) = mishap.record(store, _failure("/books/:id", "b", 3000))
+  let assert Ok(Nil) = mishap.record(store, _failure("/books/:id", "c", 2000))
+  let assert Ok(Nil) = mishap.record(store, _failure("/authors", "d", 1500))
+  let assert Ok([books, authors]) = mishap.groups(store, 10)
+  assert books.route == "/books/:id"
+  assert books.count == 3
+  assert books.first_seen == 1000
+  assert books.last_seen == 3000
+  // The newest occurrence names the last request, even if it arrived late.
+  assert books.last_request_id == "b"
+  assert authors.count == 1
+  assert mishap.initialize(store) == Ok(Nil)
+}
+
+test "occurrences are kept newest first, up to the limit" {
+  let store = _store("occurrences")
+  list.each(list.range(1, 61), fn(n) {
+    let assert Ok(Nil) = mishap.record(store, _failure("/r", "req", n))
+    Nil
+  })
+  let assert Ok([group]) = mishap.groups(store, 10)
+  let assert Ok(recent) = mishap.occurrences(store, group, 100)
+  assert list.length(recent) == mishap.kept_occurrences()
+  let assert [newest, ..] = recent
+  assert newest.seen_at == 60
+}
+
+test "resolving hides a group until it comes back as a regression" {
+  let store = _store("resolve")
+  let assert Ok(Nil) = mishap.record(store, _failure("/r", "a", 1))
+  let assert Ok([group]) = mishap.groups(store, 10)
+  assert group.open()
+  let assert Ok(Nil) = mishap.resolve(store, group.id, "ada")
+  assert mishap.groups_where(store, mishap.Show.Open, 10) == Ok([])
+  let assert Ok(Some(resolved)) = mishap.find(store, group.id)
+  assert !resolved.open()
+  assert resolved.resolved_by == "ada"
+  let assert Ok(Nil) = mishap.record(store, _failure("/r", "b", 2))
+  let assert Ok([again]) = mishap.groups_where(store, mishap.Show.Open, 10)
+  assert again.regressed
+  let assert Ok(Nil) = mishap.resolve(store, group.id, "ada")
+  let assert Ok(Nil) = mishap.reopen(store, group.id)
+  let assert Ok(Some(reopened)) = mishap.find(store, group.id)
+  assert reopened.open()
+  assert mishap.find(store, 9999) == Ok(None)
+}
+
+test "pruning removes groups not seen since the cutoff" {
+  let store = _store("prune")
+  let assert Ok(Nil) = mishap.record(store, _failure("/old", "a", 100))
+  let assert Ok(Nil) = mishap.record(store, _failure("/new", "b", 5000))
+  let assert Ok(Nil) = mishap.prune_before(store, 1000)
+  let assert Ok([group]) = mishap.groups(store, 10)
+  assert group.route == "/new"
+}
+
+test "long values are cut to size" {
+  let store = _store("cut")
+  let long = Occurrence("GET", "/" + string.repeat("x", 600), "c", 500, "r", 1)
+  let assert Ok(Nil) = mishap.record(store, long)
+  let assert Ok([group]) = mishap.groups(store, 10)
+  assert string.length(group.route) == 512
+}
+
+test "captured requests record 5xx responses only" {
+  let store = _store("capture")
+  let handler = mishap.capture(
+    store,
+    fn(_) { "/books/:id" },
+    fn(request: http.Request) {
+      match request.path {
+        "/books/7" -> http.text(503, "down")
+        _ -> http.text(200, "fine")
+      }
+    }
+  )
+  let assert Ok(ok) = http.get("http://127.0.0.1:8000/books/1")
+  let assert Ok(failing) = http.get("http://127.0.0.1:8000/books/7")
+  assert handler(ok).status == 200
+  assert handler(failing.with_header("x-request-id", "req-9")).status == 503
+  let assert Ok([group]) = mishap.groups(store, 10)
+  assert group.method == "GET"
+  assert group.route == "/books/:id"
+  assert group.status == 503
+  assert group.last_request_id == "req-9"
+}
+
+test "logged errors are grouped by where they happened" {
+  let store = _store("loggit")
+  let collect = mishap.from_loggit(store)
+  let frame = loggit.Frame("orders", "charge", 2, None, None)
+  let failure = loggit.Failure("error", "secret details", None, [frame])
+  collect(
+    loggit.Event(
+      loggit.Level.Error,
+      "card 4242 declined",
+      5000000,
+      None,
+      [],
+      Some(failure)
+    )
+  )
+  collect(
+    loggit.Event(
+      loggit.Level.Error,
+      "nightly run",
+      6000000,
+      Some("digest"),
+      [#("error_group", "nightly digest")],
+      None
+    )
+  )
+  // Request failures are left to `capture`.
+  collect(
+    loggit.Event(
+      loggit.Level.Error,
+      "x",
+      7000000,
+      None,
+      [#("request_id", "r")],
+      None
+    )
+  )
+  let assert Ok(groups) = mishap.groups(store, 10)
+  assert list.map(groups, fn(group: mishap.Group) {
+    #(group.route, group.category, group.method)
+  }) == [
+    #("nightly digest", "Logged error", "LOG"),
+    #("orders.charge/2", "Logged error", "LOG"),
+  ]
+}
+
+test "telemetry spans that raise are recorded by name" {
+  let store = _store("tattle")
+  let handle = mishap.from_tattle(store)
+  handle(
+    tattle.Event(
+      ["mail", "send"],
+      tattle.Phase.Exception,
+      Nil,
+      None,
+      Some("error")
+    )
+  )
+  handle(tattle.Event(["mail", "send"], tattle.Phase.Stop, Nil, Some(10), None))
+  let assert Ok([group]) = mishap.groups(store, 10)
+  assert group.route == "mail.send"
+  assert group.category == "Raised error"
+  assert group.method == "EVENT"
+}

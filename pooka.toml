@@ -1,0 +1,16 @@
+name = "mishap"
+version = "1.0.0"
+description = "Grouped, sanitized failure records for Pooka services, from requests, Loggit and Tattle, kept in SQLite"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "mishap" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/mishap/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+sqliter = ">= 1.0.0 and < 2.0.0"
+loggit = ">= 1.0.0 and < 2.0.0"
+tattle = ">= 1.0.0 and < 2.0.0"
